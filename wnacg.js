@@ -7,7 +7,7 @@ class Wnacg extends ComicSource {
     // unique id of the source
     key = "wnacg"
 
-    version = "1.0.12"
+    version = "1.0.13"
 
     minAppVersion = "1.0.0"
 
@@ -23,7 +23,7 @@ class Wnacg extends ComicSource {
     }
 
     isPublicationDomain(domain) {
-        return /^(?:www\.)?wn(?:acg)?\d+\.link$/i.test(domain)
+        return /^(?:www\.)?(?:wn(?:acg)?\d+\.link|wnacglink\.(?:com|net))$/i.test(domain)
     }
 
     contentDomain(domain) {
@@ -66,7 +66,8 @@ class Wnacg extends ComicSource {
 
     overwriteDomains(domains) {
         if (domains.length != 0) {
-            Wnacg.domains = domains.slice(0, 3)
+            // The publication page currently lists four mirrors (two primary, two backup).
+            Wnacg.domains = domains.slice(0, 4)
             this.saveData('domains', Wnacg.domains)
         }
     }
@@ -174,7 +175,7 @@ class Wnacg extends ComicSource {
     async init() {
         let selection = Number(this.loadSetting('domainSelection') || 0)
         // A custom domain must not depend on the address publication site.
-        if (selection >= 1 && selection <= 3 && this.loadSetting('refreshDomainsOnStart')) {
+        if (selection >= 1 && selection <= 4 && this.loadSetting('refreshDomainsOnStart')) {
             await this.refreshDomains(false)
         }
     }
@@ -183,52 +184,90 @@ class Wnacg extends ComicSource {
      * 刷新域名列表
      * @param showConfirmDialog {boolean}
      */
+    normalizeMirrorDomain(value) {
+        let match = String(value || '').trim().match(/^(?:https?:)?\/\/([^\/?#]+)/i)
+        if (!match) return ''
+        let domain = match[1].replace(/:\d+$/, '').replace(/\.$/, '').toLowerCase()
+        // Only keep bare public hostnames. Reject ports, paths, and publication pages.
+        if (!/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(domain)) return ''
+        if (domain.includes('google.cn') || domain.includes('cdn-cgi') ||
+            this.isPublicationDomain(domain)) return ''
+        return domain
+    }
+
+    extractMirrorDomains(html) {
+        let domains = []
+        let seen = new Set()
+        let add = value => {
+            let domain = this.normalizeMirrorDomain(value)
+            if (domain && !seen.has(domain)) {
+                seen.add(domain)
+                domains.push(domain)
+            }
+        }
+
+        // The new publication page (wnacglink.com / .net) is rendered by JavaScript.
+        // Mirror URLs live in its inline config, not in static <a href> elements.
+        let config = html.match(/window\.__INITIAL_CONFIG__\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script>/)
+        if (config) {
+            try {
+                let sites = JSON.parse(config[1]).sites
+                if (Array.isArray(sites)) {
+                    for (let site of sites) {
+                        if (site && typeof site.url === 'string') add(site.url)
+                    }
+                }
+            } catch (e) {
+                // Fall through to the legacy link parser below.
+            }
+        }
+
+        // Keep the old parser as a fallback for the legacy publication page.
+        if (domains.length == 0) {
+            let document = new HtmlDocument(html)
+            try {
+                for (let link of document.querySelectorAll("a[href]")) {
+                    let href = link.attributes["href"]
+                    if (href) add(href)
+                }
+            } finally {
+                document.dispose()
+            }
+        }
+        return domains
+    }
+
     async refreshDomains(showConfirmDialog) {
-        let url = "https://wn01.link/"
+        let publicationUrls = ["https://wnacglink.com/", "https://wnacglink.net/"]
         let title = ""
         let message = ""
         let domains = []
         let failure = 'No domain links found'
 
         try {
-            let res = await Network.get(url, { 'cache-time': 'no' })
-            this.checkChallenge('', res.headers)
-            if (res.status == 200) {
-                let html = this.responseText(res.body)
-                this.checkChallenge(html)
-                let document = new HtmlDocument(html)
-                // 提取所有链接
-                let links = document.querySelectorAll("a[href]")
-                let seenDomains = new Set()
-
-                for (let link of links) {
-                    let href = link.attributes["href"]
-                    if (!href) continue
-
-                    // 提取域名（支持 http:// 和 https://）
-                    let match = href.match(/^https?:\/\/([^\/]+)/)
-                    if (match) {
-                        let domain = match[1]
-                        // 只提取有效的域名，排除 wn01.link 自身和其他无关链接
-                        if (domain &&
-                            domain.includes(".") &&
-                            !domain.includes("wn01.link") &&
-                            !this.isPublicationDomain(domain) &&
-                            !domain.includes("google.cn") &&
-                            !domain.includes("cdn-cgi") &&
-                            !seenDomains.has(domain)) {
-                            domains.push(domain)
-                            seenDomains.add(domain)
-                        }
+            let failures = []
+            for (let url of publicationUrls) {
+                try {
+                    let res = await Network.get(url, { 'cache-time': 'no' })
+                    this.checkChallenge('', res.headers)
+                    if (res.status != 200) {
+                        failures.push(`${url}: Invalid Status Code ${res.status}`)
+                        continue
                     }
+                    let html = this.responseText(res.body)
+                    this.checkChallenge(html)
+                    domains = this.extractMirrorDomains(html)
+                    if (domains.length > 0) {
+                        title = "Update Success"
+                        message = "Fetched: \n\n"
+                        break
+                    }
+                    failures.push(`${url}: No domain links found`)
+                } catch (e) {
+                    failures.push(`${url}: ${e}`)
                 }
-                document.dispose()
-
-                if (domains.length > 0) {
-                    title = "Update Success"
-                    message = "Fetched: \n\n"
-                }
-            } else failure = `Invalid Status Code ${res.status}`
+            }
+            if (failures.length > 0) failure = failures.join('\n')
         } catch (e) {
             if (!showConfirmDialog) throw e
             failure = String(e)
@@ -946,6 +985,7 @@ class Wnacg extends ComicSource {
             { value: '1', text: 'Domain 1' },
             { value: '2', text: 'Domain 2' },
             { value: '3', text: 'Domain 3' },
+            { value: '4', text: 'Domain 4' },
         ]
 
         return {
