@@ -5,7 +5,7 @@ Configuration file repository for venera
 ## 漫画源仓库地址 / Comic Sources Repo URL
 
 ```
-https://cdn.jsdelivr.net/gh/Gandum2077/venera-configs/index.json
+https://cdn.jsdelivr.net/gh/dbc404/venera-configs@ai/index.json
 ```
 
 ## AI 自动维护 / AI-powered maintenance
